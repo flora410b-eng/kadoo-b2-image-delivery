@@ -1,20 +1,25 @@
+
+// =====================================================
+// KADOO IMAGE DELIVERY WORKER
+// Backblaze B2 Private Bucket
+// Cloudflare Image Delivery + Cache
 //
-// Proxy Backblaze S3 compatible API requests, sending notifications to a webhook
-//
-// Adapted from https://github.com/obezuk/worker-signed-s3-template
-//
-import { AwsClient } from 'aws4fetch'
+// Based on the official Backblaze implementation:
+// https://github.com/backblaze-b2-samples/cloudflare-b2
+// =====================================================
+
+import { AwsClient } from 'aws4fetch';
+
+// =====================================================
+// 1. CONFIGURATION
+// =====================================================
 
 const UNSIGNABLE_HEADERS = [
-    // These headers appear in the request, but are never passed upstream
     'x-forwarded-proto',
     'x-real-ip',
-    // We can't include accept-encoding in the signature because Cloudflare
-    // sets the incoming accept-encoding header to "gzip, br", then modifies
-    // the outgoing request to set accept-encoding to "gzip".
-    // Not cool, Cloudflare!
     'accept-encoding',
-    // Conditional headers are not consistently passed upstream
+
+    // Conditional headers are not consistently forwarded
     'if-match',
     'if-modified-since',
     'if-none-match',
@@ -22,187 +27,537 @@ const UNSIGNABLE_HEADERS = [
     'if-unmodified-since',
 ];
 
-// URL needs colon suffix on protocol, and port as a string
-const HTTPS_PROTOCOL = "https:";
-const HTTPS_PORT = "443";
+const HTTPS_PROTOCOL = 'https:';
+const HTTPS_PORT = '443';
 
-// How many times to retry a range request where the response is missing content-range
 const RANGE_RETRY_ATTEMPTS = 3;
 
-// Filter out cf-* and any other headers we don't want to include in the signature
+// Browser cache: 24 hours
+const BROWSER_CACHE_SECONDS = 86400;
+
+// Cloudflare edge cache: 30 days
+const CLOUDFLARE_CACHE_SECONDS = 2592000;
+
+// =====================================================
+// 2. FILTER REQUEST HEADERS
+// =====================================================
+
 function filterHeaders(headers, env) {
-    // Suppress irrelevant IntelliJ warning
-    // noinspection JSCheckFunctionSignatures
-    return new Headers(Array.from(headers.entries())
-        .filter(pair => !(
-            UNSIGNABLE_HEADERS.includes(pair[0])
-            || pair[0].startsWith('cf-')
-            || ('ALLOWED_HEADERS' in env && !env['ALLOWED_HEADERS'].includes(pair[0]))
-        ))
+
+    return new Headers(
+        Array.from(headers.entries()).filter(([name]) => {
+
+            const headerName = name.toLowerCase();
+
+            if (UNSIGNABLE_HEADERS.includes(headerName)) {
+                return false;
+            }
+
+            if (headerName.startsWith('cf-')) {
+                return false;
+            }
+
+            if (
+                Array.isArray(env.ALLOWED_HEADERS) &&
+                !env.ALLOWED_HEADERS.includes(headerName)
+            ) {
+                return false;
+            }
+
+            return true;
+        })
     );
 }
 
+// =====================================================
+// 3. HEAD RESPONSE
+// =====================================================
+
 function createHeadResponse(response) {
+
     return new Response(null, {
+
         headers: response.headers,
+
         status: response.status,
+
         statusText: response.statusText
     });
 }
 
-function isListBucketRequest(env, path) {
-    const pathSegments = path.split('/');
+// =====================================================
+// 4. CACHE POLICY
+// =====================================================
 
-    return (env['BUCKET_NAME'] === "$path" && pathSegments.length < 2) // https://endpoint/bucket-name/
-        || (env['BUCKET_NAME'] !== "$path" && path.length === 0); // https://bucket-name.endpoint/ or https://endpoint/
+function applyImageCachePolicy(response, allowCache = false) {
+
+    const headers = new Headers(response.headers);
+
+    const contentType = (
+        headers.get('content-type') || ''
+    ).toLowerCase();
+
+    const isCacheableImage =
+
+        allowCache &&
+
+        response.status === 200 &&
+
+        contentType.startsWith('image/') &&
+
+        !headers.has('set-cookie') &&
+
+        !headers.has('content-range');
+
+    if (isCacheableImage) {
+
+        // Browser cache: 24 hours
+
+        headers.set(
+            'Cache-Control',
+            `public, max-age=${BROWSER_CACHE_SECONDS}, immutable`
+        );
+
+        // Generic CDN cache
+
+        headers.set(
+            'CDN-Cache-Control',
+            `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
+        );
+
+        // Cloudflare-specific CDN cache
+
+        headers.set(
+            'Cloudflare-CDN-Cache-Control',
+            `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
+        );
+
+    } else {
+
+        // Never cache errors, HEAD or partial responses
+
+        headers.set(
+            'Cache-Control',
+            'no-store'
+        );
+
+        headers.delete('CDN-Cache-Control');
+
+        headers.delete('Cloudflare-CDN-Cache-Control');
+    }
+
+    return new Response(response.body, {
+
+        status: response.status,
+
+        statusText: response.statusText,
+
+        headers
+    });
 }
 
-// Supress IntelliJ's "unused default export" warning
-// noinspection JSUnusedGlobalSymbols
+// =====================================================
+// 5. BUCKET LIST DETECTION
+// =====================================================
+
+function isListBucketRequest(env, path) {
+
+    const pathSegments = path.split('/');
+
+    return (
+
+        env.BUCKET_NAME === '$path' &&
+        pathSegments.length < 2
+
+    ) || (
+
+        env.BUCKET_NAME !== '$path' &&
+        path.length === 0
+
+    );
+}
+
+// =====================================================
+// 6. ERROR RESPONSE
+// =====================================================
+
+function errorResponse(message, status = 500) {
+
+    return new Response(message, {
+
+        status,
+
+        headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff'
+        }
+    });
+}
+
+// =====================================================
+// 7. MAIN WORKER
+// =====================================================
+
 export default {
+
     async fetch(request, env) {
-        // Only allow GET and HEAD methods
-        if (!['GET', 'HEAD'].includes(request.method)){
-            return new Response(null, {
-                status: 405,
-                statusText: "Method Not Allowed"
-            });
-        }
 
-        const url = new URL(request.url);
+        try {
 
-        // Incoming protocol and port is taken from the worker's environment.
-        // Local dev mode uses plain http on 8787, and it's possible to deploy
-        // a worker on plain http. B2 only supports https on 443
-        url.protocol = HTTPS_PROTOCOL;
-        url.port = HTTPS_PORT;
+            // -------------------------------------------------
+            // METHOD VALIDATION
+            // -------------------------------------------------
 
-        // Remove leading slashes from path
-        let path = url.pathname.replace(/^\//, '');
-        // Remove trailing slashes
-        path = path.replace(/\/$/, '');
+            if (!['GET', 'HEAD'].includes(request.method)) {
 
-        // Reject list bucket requests unless configuration allows it
-        if (isListBucketRequest(env, path) && String(env['ALLOW_LIST_BUCKET']) !== "true") {
-            return new Response(null, {
-                status: 404,
-                statusText: "Not Found"
-            });
-        }
-
-        // Set RCLONE_DOWNLOAD to "true" to use rclone with --b2-download-url
-        // See https://rclone.org/b2/#b2-download-url
-        const rcloneDownload = String(env["RCLONE_DOWNLOAD"]) === 'true';
-
-        // Set upstream target hostname.
-        switch (env['BUCKET_NAME']) {
-            case "$path":
-                // Bucket name is initial segment of URL path
-                url.hostname = env['B2_ENDPOINT'];
-                break;
-            case "$host":
-                // Bucket name is initial subdomain of the incoming hostname
-                url.hostname = url.hostname.split('.')[0] + '.' + env['B2_ENDPOINT'];
-                break;
-            default:
-                // Bucket name is specified in the BUCKET_NAME variable
-                url.hostname = env['BUCKET_NAME'] + "." + env['B2_ENDPOINT'];
-                break;
-        }
-
-        // Certain headers, such as x-real-ip, appear in the incoming request but
-        // are removed from the outgoing request. If they are in the outgoing
-        // signed headers, B2 can't validate the signature.
-        const headers = filterHeaders(request.headers, env);
-
-        // Create an S3 API client that can sign the outgoing request
-        const client = new AwsClient({
-            "accessKeyId": env['B2_APPLICATION_KEY_ID'],
-            "secretAccessKey": env['B2_APPLICATION_KEY'],
-            "service": "s3",
-        });
-
-        // Save the request method, so we can process responses for HEAD requests appropriately
-        const requestMethod = request.method;
-
-        if (rcloneDownload) {
-            if (env['BUCKET_NAME'] === "$path") {
-                // Remove leading file/ prefix from the path
-                url.pathname = path.replace(/^file\//, "");
-            } else {
-                // Remove leading file/{bucket_name}/ prefix from the path 
-                url.pathname = path.replace(/^file\/[^/]+\//, "");
-            }            
-        }
-
-        // Sign the outgoing request
-        //
-        // For HEAD requests Cloudflare appears to change the method on the outgoing request to GET (#18), which
-        // breaks the signature, resulting in a 403. So, change all HEADs to GETs. This is not too inefficient,
-        // since we won't read the body of the response if the original request was a HEAD.
-        const signedRequest = await client.sign(url.toString(), {
-            method: 'GET',
-            headers: headers
-        });
-
-        // For large files, Cloudflare will return the entire file, rather than the requested range
-        // So, if there is a range header in the request, check that the response contains the
-        // content-range header. If not, abort the request and try again.
-        // See https://community.cloudflare.com/t/cloudflare-worker-fetch-ignores-byte-request-range-on-initial-request/395047/4
-        if (signedRequest.headers.has("range")) {
-            let attempts = RANGE_RETRY_ATTEMPTS;
-            let response;
-            do {
-                let controller = new AbortController();
-                response = await fetch(signedRequest.url, {
-                    method: signedRequest.method,
-                    headers: signedRequest.headers,
-                    signal: controller.signal,
-                });
-                if (response.headers.has("content-range")) {
-                    // Only log if it didn't work first time
-                    if (attempts < RANGE_RETRY_ATTEMPTS) {
-                        console.log(`Retry for ${signedRequest.url} succeeded - response has content-range header`);
-                    }
-                    // Break out of loop and return the response
-                    break;
-                } else if (response.ok) {
-                    attempts -= 1;
-                    console.error(`Range header in request for ${signedRequest.url} but no content-range header in response. Will retry ${attempts} more times`);
-                    // Do not abort on the last attempt, as we want to return the response
-                    if (attempts > 0) {
-                        controller.abort();
-                    }
-                } else {
-                    // Response is not ok, so don't retry
-                    break;
-                }
-            } while (attempts > 0);
-
-            if (attempts <= 0) {
-                console.error(`Tried range request for ${signedRequest.url} ${RANGE_RETRY_ATTEMPTS} times, but no content-range in response.`);
+                return errorResponse(
+                    'Method Not Allowed',
+                    405
+                );
             }
+
+            // -------------------------------------------------
+            // ENVIRONMENT VALIDATION
+            // -------------------------------------------------
+
+            const accessKeyId = String(
+                env.B2_APPLICATION_KEY_ID || ''
+            ).trim();
+
+            const secretAccessKey = String(
+                env.B2_APPLICATION_KEY || ''
+            ).trim();
+
+            const endpoint = String(
+                env.B2_ENDPOINT || ''
+            ).trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+
+            const bucketName = String(
+                env.BUCKET_NAME || ''
+            ).trim();
+
+            if (
+                !accessKeyId ||
+                !secretAccessKey ||
+                !endpoint ||
+                !bucketName
+            ) {
+
+                console.error(
+                    'Missing required Worker configuration'
+                );
+
+                return errorResponse(
+                    'Worker configuration is incomplete',
+                    500
+                );
+            }
+
+            // -------------------------------------------------
+            // URL NORMALIZATION
+            // -------------------------------------------------
+
+            const url = new URL(request.url);
+
+            // B2 only supports HTTPS on port 443
+
+            url.protocol = HTTPS_PROTOCOL;
+
+            url.port = HTTPS_PORT;
+
+            // Preserve the exact incoming object path.
+            // Do not remove "=" or decode/rewrite path segments.
+
+            let path = url.pathname.replace(/^\//, '');
+
+            path = path.replace(/\/$/, '');
+
+            // -------------------------------------------------
+            // BLOCK BUCKET LISTING
+            // -------------------------------------------------
+
+            if (
+
+                isListBucketRequest(
+                    { BUCKET_NAME: bucketName },
+                    path
+                ) &&
+
+                String(env.ALLOW_LIST_BUCKET) !== 'true'
+
+            ) {
+
+                return errorResponse(
+                    'Not Found',
+                    404
+                );
+            }
+
+            // -------------------------------------------------
+            // RCLONE CONFIGURATION
+            // -------------------------------------------------
+
+            const rcloneDownload =
+                String(env.RCLONE_DOWNLOAD) === 'true';
+
+            // -------------------------------------------------
+            // B2 ENDPOINT ROUTING
+            // -------------------------------------------------
+
+            switch (bucketName) {
+
+                case '$path':
+
+                    url.hostname = endpoint;
+
+                    break;
+
+                case '$host':
+
+                    url.hostname =
+                        url.hostname.split('.')[0] +
+                        '.' +
+                        endpoint;
+
+                    break;
+
+                default:
+
+                    url.hostname =
+                        bucketName +
+                        '.' +
+                        endpoint;
+
+                    break;
+            }
+
+            // -------------------------------------------------
+            // FILTER REQUEST HEADERS
+            // -------------------------------------------------
+
+            const headers = filterHeaders(
+                request.headers,
+                env
+            );
+
+            // -------------------------------------------------
+            // S3 AUTHENTICATION
+            // -------------------------------------------------
+
+            // Important:
+            // Let aws4fetch detect the Backblaze region
+            // from the final S3 hostname.
+            //
+            // For this account it should detect:
+            // us-east-005
+            //
+            // Do not change the signed URL or Host afterward.
+
+            const client = new AwsClient({
+
+                accessKeyId,
+
+                secretAccessKey,
+
+                service: 's3',
+
+                retries: 0
+
+            });
+
+            // Preserve original request method
+
+            const requestMethod = request.method;
+
+            // -------------------------------------------------
+            // RCLONE DOWNLOAD MODE
+            // -------------------------------------------------
+
+            if (rcloneDownload) {
+
+                if (bucketName === '$path') {
+
+                    url.pathname =
+                        path.replace(/^file\//, '');
+
+                } else {
+
+                    url.pathname =
+                        path.replace(/^file\/[^/]+\//, '');
+                }
+            }
+
+            // -------------------------------------------------
+            // SIGN REQUEST
+            // -------------------------------------------------
+
+            // Preserve the official Backblaze behavior:
+            // Sign HEAD requests as GET because Cloudflare
+            // may transform HEAD requests upstream.
+
+            const signedRequest = await client.sign(
+
+                url.toString(),
+
+                {
+
+                    method: 'GET',
+
+                    headers
+                }
+            );
+
+            // -------------------------------------------------
+            // RANGE REQUEST HANDLING
+            // -------------------------------------------------
+
+            if (signedRequest.headers.has('range')) {
+
+                let attempts = RANGE_RETRY_ATTEMPTS;
+
+                let response;
+
+                do {
+
+                    const controller = new AbortController();
+
+                    response = await fetch(
+
+                        signedRequest.url,
+
+                        {
+
+                            method: signedRequest.method,
+
+                            headers: signedRequest.headers,
+
+                            signal: controller.signal
+
+                        }
+                    );
+
+                    if (response.headers.has('content-range')) {
+
+                        if (attempts < RANGE_RETRY_ATTEMPTS) {
+
+                            console.log(
+                                'Range request retry succeeded'
+                            );
+                        }
+
+                        break;
+
+                    } else if (response.ok) {
+
+                        attempts--;
+
+                        console.error(
+                            `Missing content-range. Remaining retries: ${attempts}`
+                        );
+
+                        if (attempts > 0) {
+
+                            controller.abort();
+                        }
+
+                    } else {
+
+                        break;
+                    }
+
+                } while (attempts > 0);
+
+                if (attempts <= 0) {
+
+                    console.error(
+                        'Range request did not return content-range'
+                    );
+                }
+
+                // HEAD must never be cached
+
+                if (requestMethod === 'HEAD') {
+
+                    return applyImageCachePolicy(
+
+                        createHeadResponse(response),
+
+                        false
+                    );
+                }
+
+                // Range responses are not cached by this policy
+
+                return applyImageCachePolicy(
+
+                    response,
+
+                    false
+                );
+            }
+
+            // -------------------------------------------------
+            // FETCH FROM BACKBLAZE
+            // -------------------------------------------------
+
+            const response = await fetch(signedRequest);
+
+            // -------------------------------------------------
+            // UPSTREAM DIAGNOSTICS
+            // -------------------------------------------------
+
+            console.log(
+
+                '[KADOO B2]',
+
+                'Method:', requestMethod,
+
+                'Status:', response.status,
+
+                'Request ID:',
+                response.headers.get('x-amz-request-id') || 'N/A'
+
+            );
+
+            // -------------------------------------------------
+            // HEAD RESPONSE
+            // -------------------------------------------------
 
             if (requestMethod === 'HEAD') {
-                // Original request was HEAD, so return a new Response without a body
-                return createHeadResponse(response);
+
+                return applyImageCachePolicy(
+
+                    createHeadResponse(response),
+
+                    false
+                );
             }
 
-            // Return whatever response we have rather than an error response
-            // This response cannot be aborted, otherwise it will raise an exception
-            return response;
+            // -------------------------------------------------
+            // IMAGE DELIVERY + CACHE
+            // -------------------------------------------------
+
+            return applyImageCachePolicy(
+
+                response,
+
+                true
+            );
+
+        } catch (error) {
+
+            // Never log credentials or signed request URLs
+
+            console.error(
+                '[KADOO B2 WORKER ERROR]',
+                error.message
+            );
+
+            return errorResponse(
+                'Image delivery failed',
+                502
+            );
         }
-
-        // Send the signed request to B2
-        const fetchPromise = fetch(signedRequest);
-
-        if (requestMethod === 'HEAD') {
-            const response = await fetchPromise;
-            // Original request was HEAD, so return a new Response without a body
-            return createHeadResponse(response);
-        }
-
-        // Return the upstream response unchanged
-        return fetchPromise;
-    },
+    }
 };
