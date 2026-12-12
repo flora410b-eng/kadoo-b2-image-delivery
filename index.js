@@ -1,627 +1,549 @@
 
 // =====================================================
 // KADOO IMAGE DELIVERY WORKER
-// Backblaze B2 Private Bucket
-// Cloudflare Image Delivery + Cache
-//
-// Based on the official Backblaze implementation:
-// https://github.com/backblaze-b2-samples/cloudflare-b2
+// Backblaze B2 Private Bucket + Cloudflare Delivery Cache
+// Based on official Backblaze Cloudflare B2 sample.
 // =====================================================
 
 import { AwsClient } from 'aws4fetch';
 
-// =====================================================
-// 1. CONFIGURATION
-// =====================================================
-
-const UNSIGNABLE_HEADERS = [
-    'x-forwarded-proto',
-    'x-real-ip',
-    'accept-encoding',
-
-    // Conditional headers are not consistently forwarded
-    'if-match',
-    'if-modified-since',
-    'if-none-match',
-    'if-range',
-    'if-unmodified-since',
-];
-
-const HTTPS_PROTOCOL = 'https:';
-const HTTPS_PORT = '443';
+const UNSIGNABLE_HEADERS = new Set([
+  'x-forwarded-proto',
+  'x-real-ip',
+  'accept-encoding',
+  'if-match',
+  'if-modified-since',
+  'if-none-match',
+  'if-range',
+  'if-unmodified-since',
+]);
 
 const RANGE_RETRY_ATTEMPTS = 3;
-
-// Browser cache: 24 hours
 const BROWSER_CACHE_SECONDS = 86400;
-
-// Cloudflare edge cache: 30 days
 const CLOUDFLARE_CACHE_SECONDS = 2592000;
 
 // =====================================================
-// 2. FILTER REQUEST HEADERS
-// =====================================================
-
-function filterHeaders(headers, env) {
-
-    return new Headers(
-        Array.from(headers.entries()).filter(([name]) => {
-
-            const headerName = name.toLowerCase();
-
-            if (UNSIGNABLE_HEADERS.includes(headerName)) {
-                return false;
-            }
-
-            if (headerName.startsWith('cf-')) {
-                return false;
-            }
-
-            if (
-                Array.isArray(env.ALLOWED_HEADERS) &&
-                !env.ALLOWED_HEADERS.includes(headerName)
-            ) {
-                return false;
-            }
-
-            return true;
-        })
-    );
-}
-
-// =====================================================
-// 3. HEAD RESPONSE
-// =====================================================
-
-function createHeadResponse(response) {
-
-    return new Response(null, {
-
-        headers: response.headers,
-
-        status: response.status,
-
-        statusText: response.statusText
-    });
-}
-
-// =====================================================
-// 4. CACHE POLICY
-// =====================================================
-
-function applyImageCachePolicy(response, allowCache = false) {
-
-    const headers = new Headers(response.headers);
-
-    const contentType = (
-        headers.get('content-type') || ''
-    ).toLowerCase();
-
-    const isCacheableImage =
-
-        allowCache &&
-
-        response.status === 200 &&
-
-        contentType.startsWith('image/') &&
-
-        !headers.has('set-cookie') &&
-
-        !headers.has('content-range');
-
-    if (isCacheableImage) {
-
-        // Browser cache: 24 hours
-
-        headers.set(
-            'Cache-Control',
-            `public, max-age=${BROWSER_CACHE_SECONDS}, immutable`
-        );
-
-        // Generic CDN cache
-
-        headers.set(
-            'CDN-Cache-Control',
-            `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
-        );
-
-        // Cloudflare-specific CDN cache
-
-        headers.set(
-            'Cloudflare-CDN-Cache-Control',
-            `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
-        );
-
-    } else {
-
-        // Never cache errors, HEAD or partial responses
-
-        headers.set(
-            'Cache-Control',
-            'no-store'
-        );
-
-        headers.delete('CDN-Cache-Control');
-
-        headers.delete('Cloudflare-CDN-Cache-Control');
-    }
-
-    return new Response(response.body, {
-
-        status: response.status,
-
-        statusText: response.statusText,
-
-        headers
-    });
-}
-
-// =====================================================
-// 5. BUCKET LIST DETECTION
-// =====================================================
-
-function isListBucketRequest(env, path) {
-
-    const pathSegments = path.split('/');
-
-    return (
-
-        env.BUCKET_NAME === '$path' &&
-        pathSegments.length < 2
-
-    ) || (
-
-        env.BUCKET_NAME !== '$path' &&
-        path.length === 0
-
-    );
-}
-
-// =====================================================
-// 6. ERROR RESPONSE
+// ERROR RESPONSE
 // =====================================================
 
 function errorResponse(message, status = 500) {
-
-    return new Response(message, {
-
-        status,
-
-        headers: {
-            'Content-Type': 'text/plain; charset=utf-8',
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff'
-        }
-    });
+  return new Response(message, {
+    status,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 // =====================================================
-// 7. MAIN WORKER
+// FILTER HEADERS
+// =====================================================
+
+function filterHeaders(sourceHeaders, env) {
+  let allowedHeaders = null;
+
+  if (Array.isArray(env.ALLOWED_HEADERS)) {
+    allowedHeaders = new Set(
+      env.ALLOWED_HEADERS.map((name) =>
+        String(name).toLowerCase().trim()
+      )
+    );
+  } else if (
+    typeof env.ALLOWED_HEADERS === 'string' &&
+    env.ALLOWED_HEADERS.trim()
+  ) {
+    allowedHeaders = new Set(
+      env.ALLOWED_HEADERS.split(',').map((name) =>
+        name.toLowerCase().trim()
+      )
+    );
+  }
+
+  const filtered = new Headers();
+
+  for (const [rawName, value] of sourceHeaders.entries()) {
+    const name = rawName.toLowerCase();
+
+    if (UNSIGNABLE_HEADERS.has(name)) continue;
+    if (name.startsWith('cf-')) continue;
+    if (allowedHeaders && !allowedHeaders.has(name)) continue;
+
+    filtered.set(name, value);
+  }
+
+  return filtered;
+}
+
+// =====================================================
+// BUCKET LIST DETECTION
+// =====================================================
+
+function isListBucketRequest(bucketName, path) {
+  const segments = path.split('/').filter(Boolean);
+
+  if (bucketName === '$path') {
+    return segments.length < 2;
+  }
+
+  return path.length === 0;
+}
+
+// =====================================================
+// HEAD RESPONSE
+// =====================================================
+
+function createHeadResponse(response) {
+  return new Response(null, {
+    headers: response.headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+}
+
+// =====================================================
+// IMAGE CACHE POLICY
+// =====================================================
+
+function applyImageCachePolicy(response, allowCache = false) {
+  const headers = new Headers(response.headers);
+
+  const contentType = (
+    headers.get('content-type') || ''
+  ).toLowerCase();
+
+  const isCacheableImage =
+    allowCache &&
+    response.status === 200 &&
+    contentType.startsWith('image/') &&
+    !headers.has('set-cookie') &&
+    !headers.has('content-range');
+
+  if (isCacheableImage) {
+    headers.set(
+      'Cache-Control',
+      `public, max-age=${BROWSER_CACHE_SECONDS}, immutable`
+    );
+
+    headers.set(
+      'CDN-Cache-Control',
+      `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
+    );
+
+    headers.set(
+      'Cloudflare-CDN-Cache-Control',
+      `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
+    );
+  } else {
+    headers.set('Cache-Control', 'no-store');
+    headers.delete('CDN-Cache-Control');
+    headers.delete('Cloudflare-CDN-Cache-Control');
+  }
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+// =====================================================
+// SIGNATURE DIAGNOSTICS
+// =====================================================
+
+function getCredentialScope(authorization) {
+  const match = authorization.match(
+    /Credential=[^/]+\/([^,]+)/
+  );
+
+  return match ? match[1] : 'NOT_FOUND';
+}
+
+function getSignedHeaders(authorization) {
+  const match = authorization.match(
+    /SignedHeaders=([^,]+)/
+  );
+
+  return match ? match[1] : 'NOT_FOUND';
+}
+
+async function logUpstreamResponse(response, signedRequest, region) {
+  const signedUrl = new URL(signedRequest.url);
+
+  const authorization =
+    signedRequest.headers.get('authorization') || '';
+
+  // Never log credentials or the complete signature.
+
+  console.log(
+    '[KADOO SIG DIAGNOSTICS]',
+    JSON.stringify({
+      host: signedUrl.host,
+      path: signedUrl.pathname,
+      method: signedRequest.method,
+      configuredRegion: region,
+      credentialScope: getCredentialScope(authorization),
+      signedHeaders: getSignedHeaders(authorization),
+      hasPayloadHash: signedRequest.headers.has(
+        'x-amz-content-sha256'
+      ),
+      hasDate: signedRequest.headers.has('x-amz-date'),
+    })
+  );
+
+  console.log(
+    '[KADOO B2 UPSTREAM]',
+    JSON.stringify({
+      status: response.status,
+      requestId:
+        response.headers.get('x-amz-request-id') || 'N/A',
+      contentType:
+        response.headers.get('content-type') || 'N/A',
+    })
+  );
+
+  if (!response.ok) {
+    try {
+      const body = await response.clone().text();
+
+      console.error(
+        '[KADOO B2 ERROR BODY]',
+        body.slice(0, 1200)
+      );
+    } catch (error) {
+      console.error(
+        '[KADOO B2 ERROR BODY READ FAILED]',
+        error.message
+      );
+    }
+  }
+}
+
+// =====================================================
+// MAIN WORKER
 // =====================================================
 
 export default {
+  async fetch(request, env) {
+    try {
+
+      // -------------------------------------------------
+      // 1. METHOD VALIDATION
+      // -------------------------------------------------
+
+      if (
+        request.method !== 'GET' &&
+        request.method !== 'HEAD'
+      ) {
+        return errorResponse(
+          'Method Not Allowed',
+          405
+        );
+      }
+
+      // -------------------------------------------------
+      // 2. ENVIRONMENT VALIDATION
+      // -------------------------------------------------
+
+      const accessKeyId = String(
+        env.B2_APPLICATION_KEY_ID || ''
+      ).trim();
+
+      const secretAccessKey = String(
+        env.B2_APPLICATION_KEY || ''
+      ).trim();
+
+      const endpoint = String(
+        env.B2_ENDPOINT || ''
+      )
+        .trim()
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/+$/, '')
+        .toLowerCase();
+
+      const bucketName = String(
+        env.BUCKET_NAME || ''
+      ).trim();
+
+      const endpointMatch = endpoint.match(
+        /^s3\.([a-z0-9-]+)\.backblazeb2\.com$/i
+      );
+
+      if (
+        !accessKeyId ||
+        !secretAccessKey ||
+        !endpointMatch ||
+        !bucketName
+      ) {
+        console.error(
+          '[KADOO CONFIG ERROR]',
+          JSON.stringify({
+            hasAccessKeyId: Boolean(accessKeyId),
+            hasApplicationKey: Boolean(secretAccessKey),
+            endpointValid: Boolean(endpointMatch),
+            hasBucketName: Boolean(bucketName),
+          })
+        );
+
+        return errorResponse(
+          'Worker configuration is incomplete or invalid',
+          500
+        );
+      }
+
+      // -------------------------------------------------
+      // 3. EXPLICIT BACKBLAZE REGION
+      // -------------------------------------------------
+
+      const region = endpointMatch[1];
+
+      // Expected for Kadoo:
+      // us-east-005
+
+      // -------------------------------------------------
+      // 4. UPSTREAM URL
+      // -------------------------------------------------
+
+      const upstreamUrl = new URL(request.url);
+
+      upstreamUrl.protocol = 'https:';
+      upstreamUrl.port = '443';
+
+      // Preserve exact encoded object path.
+
+      const objectPath = upstreamUrl.pathname.replace(
+        /^\/+|\/+$/g,
+        ''
+      );
+
+      if (
+        isListBucketRequest(
+          bucketName,
+          objectPath
+        ) &&
+        String(env.ALLOW_LIST_BUCKET).toLowerCase() !== 'true'
+      ) {
+        return errorResponse(
+          'Not Found',
+          404
+        );
+      }
 
-    async fetch(request, env) {
+      const rcloneDownload =
+        String(env.RCLONE_DOWNLOAD).toLowerCase() === 'true';
 
-        try {
+      // -------------------------------------------------
+      // 5. B2 HOST ROUTING
+      // -------------------------------------------------
 
-            // -------------------------------------------------
-            // METHOD VALIDATION
-            // -------------------------------------------------
+      switch (bucketName) {
 
-            if (!['GET', 'HEAD'].includes(request.method)) {
+        case '$path':
 
-                return errorResponse(
-                    'Method Not Allowed',
-                    405
-                );
-            }
+          upstreamUrl.hostname = endpoint;
 
-            // -------------------------------------------------
-            // ENVIRONMENT VALIDATION
-            // -------------------------------------------------
+          break;
 
-            const accessKeyId = String(
-                env.B2_APPLICATION_KEY_ID || ''
-            ).trim();
+        case '$host': {
 
-            const secretAccessKey = String(
-                env.B2_APPLICATION_KEY || ''
-            ).trim();
+          const incomingHostLabel =
+            new URL(request.url).hostname.split('.')[0];
 
-            const endpoint = String(
-                env.B2_ENDPOINT || ''
-            ).trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-
-            const bucketName = String(
-                env.BUCKET_NAME || ''
-            ).trim();
-
-            if (
-                !accessKeyId ||
-                !secretAccessKey ||
-                !endpoint ||
-                !bucketName
-            ) {
-
-                console.error(
-                    'Missing required Worker configuration'
-                );
-
-                return errorResponse(
-                    'Worker configuration is incomplete',
-                    500
-                );
-            }
-
-            // -------------------------------------------------
-            // URL NORMALIZATION
-            // -------------------------------------------------
-
-            const url = new URL(request.url);
-
-            // B2 only supports HTTPS on port 443
-
-            url.protocol = HTTPS_PROTOCOL;
-
-            url.port = HTTPS_PORT;
-
-            // Preserve the exact incoming object path.
-            // Do not remove "=" or decode/rewrite path segments.
-
-            let path = url.pathname.replace(/^\//, '');
-
-            path = path.replace(/\/$/, '');
-
-            // -------------------------------------------------
-            // BLOCK BUCKET LISTING
-            // -------------------------------------------------
-
-            if (
-
-                isListBucketRequest(
-                    { BUCKET_NAME: bucketName },
-                    path
-                ) &&
-
-                String(env.ALLOW_LIST_BUCKET) !== 'true'
-
-            ) {
-
-                return errorResponse(
-                    'Not Found',
-                    404
-                );
-            }
-
-            // -------------------------------------------------
-            // RCLONE CONFIGURATION
-            // -------------------------------------------------
-
-            const rcloneDownload =
-                String(env.RCLONE_DOWNLOAD) === 'true';
-
-            // -------------------------------------------------
-            // B2 ENDPOINT ROUTING
-            // -------------------------------------------------
-
-            switch (bucketName) {
-
-                case '$path':
-
-                    url.hostname = endpoint;
-
-                    break;
-
-                case '$host':
-
-                    url.hostname =
-                        url.hostname.split('.')[0] +
-                        '.' +
-                        endpoint;
-
-                    break;
-
-                default:
-
-                    url.hostname =
-                        bucketName +
-                        '.' +
-                        endpoint;
-
-                    break;
-            }
-
-            // -------------------------------------------------
-            // FILTER REQUEST HEADERS
-            // -------------------------------------------------
-
-            const headers = filterHeaders(
-                request.headers,
-                env
-            );
-
-            // -------------------------------------------------
-            // S3 AUTHENTICATION
-            // -------------------------------------------------
-
-            // Important:
-            // Let aws4fetch detect the Backblaze region
-            // from the final S3 hostname.
-            //
-            // For this account it should detect:
-            // us-east-005
-            //
-            // Do not change the signed URL or Host afterward.
-
-            const client = new AwsClient({
-
-                accessKeyId,
-
-                secretAccessKey,
-
-                service: 's3',
-
-                retries: 0
-
-            });
-
-            // Preserve original request method
-
-            const requestMethod = request.method;
-
-            // -------------------------------------------------
-            // RCLONE DOWNLOAD MODE
-            // -------------------------------------------------
-
-            if (rcloneDownload) {
-
-                if (bucketName === '$path') {
-
-                    url.pathname =
-                        path.replace(/^file\//, '');
-
-                } else {
-
-                    url.pathname =
-                        path.replace(/^file\/[^/]+\//, '');
-                }
-            }
-
-            // -------------------------------------------------
-            // SIGN REQUEST
-            // -------------------------------------------------
-
-            // Preserve the official Backblaze behavior:
-            // Sign HEAD requests as GET because Cloudflare
-            // may transform HEAD requests upstream.
-
-            const signedRequest = await client.sign(
-
-                url.toString(),
-
-                {
-
-                    method: 'GET',
-
-                    headers
-                }
-            );
-
-            // -------------------------------------------------
-            // RANGE REQUEST HANDLING
-            // -------------------------------------------------
-
-            if (signedRequest.headers.has('range')) {
-
-                let attempts = RANGE_RETRY_ATTEMPTS;
-
-                let response;
-
-                do {
-
-                    const controller = new AbortController();
-
-                    response = await fetch(
-
-                        signedRequest.url,
-
-                        {
-
-                            method: signedRequest.method,
-
-                            headers: signedRequest.headers,
-
-                            signal: controller.signal
-
-                        }
-                    );
-
-                    if (response.headers.has('content-range')) {
-
-                        if (attempts < RANGE_RETRY_ATTEMPTS) {
-
-                            console.log(
-                                'Range request retry succeeded'
-                            );
-                        }
-
-                        break;
-
-                    } else if (response.ok) {
-
-                        attempts--;
-
-                        console.error(
-                            `Missing content-range. Remaining retries: ${attempts}`
-                        );
-
-                        if (attempts > 0) {
-
-                            controller.abort();
-                        }
-
-                    } else {
-
-                        break;
-                    }
-
-                } while (attempts > 0);
-
-                if (attempts <= 0) {
-
-                    console.error(
-                        'Range request did not return content-range'
-                    );
-                }
-
-                // HEAD must never be cached
-
-                if (requestMethod === 'HEAD') {
-
-                    return applyImageCachePolicy(
-
-                        createHeadResponse(response),
-
-                        false
-                    );
-                }
-
-                // Range responses are not cached by this policy
-
-                return applyImageCachePolicy(
-
-                    response,
-
-                    false
-                );
-            }
-
-
-            // -------------------------------------------------
-            // FETCH FROM BACKBLAZE
-            // -------------------------------------------------
-
-            // Signature diagnostics (no secrets exposed)
-
-            const signedUrl = new URL(signedRequest.url);
-
-            const authorization =
-                signedRequest.headers.get('authorization') || '';
-
-            const scopeMatch = authorization.match(
-                /Credential=[^/]+\/([^,]+)/
-            );
-
-            const headersMatch = authorization.match(
-                /SignedHeaders=([^,]+)/
-            );
-
-            console.log('[KADOO SIG DIAGNOSTICS]', JSON.stringify({
-                host: signedUrl.host,
-                path: signedUrl.pathname,
-                method: signedRequest.method,
-                credentialScope: scopeMatch?.[1] || 'NOT_FOUND',
-                signedHeaders: headersMatch?.[1] || 'NOT_FOUND',
-                hasPayloadHash: signedRequest.headers.has(
-                    'x-amz-content-sha256'
-                ),
-                hasDate: signedRequest.headers.has('x-amz-date')
-            }));
-
-            // Execute the signed request exactly once
-
-            const response = await fetch(signedRequest);
-
-            // -------------------------------------------------
-            // UPSTREAM DIAGNOSTICS
-            // -------------------------------------------------
-
-            console.log(
-                '[KADOO B2]',
-                'Method:', requestMethod,
-                'Status:', response.status,
-                'Request ID:',
-                response.headers.get('x-amz-request-id') || 'N/A'
-            );
-
-            // -------------------------------------------------
-            // HEAD RESPONSE
-            // -------------------------------------------------
-
-            if (requestMethod === 'HEAD') {
-
-                return applyImageCachePolicy(
-                    createHeadResponse(response),
-                    false
-                );
-            }
-
-            // -------------------------------------------------
-            // IMAGE DELIVERY + CACHE
-            // -------------------------------------------------
-
-            return applyImageCachePolicy(
-                response,
-                true
-            );
-
-
-            // -------------------------------------------------
-            // UPSTREAM DIAGNOSTICS
-            // -------------------------------------------------
-
-            console.log(
-
-                '[KADOO B2]',
-
-                'Method:', requestMethod,
-
-                'Status:', response.status,
-
-                'Request ID:',
-                response.headers.get('x-amz-request-id') || 'N/A'
-
-            );
-
-            // -------------------------------------------------
-            // HEAD RESPONSE
-            // -------------------------------------------------
-
-            if (requestMethod === 'HEAD') {
-
-                return applyImageCachePolicy(
-
-                    createHeadResponse(response),
-
-                    false
-                );
-            }
-
-            // -------------------------------------------------
-            // IMAGE DELIVERY + CACHE
-            // -------------------------------------------------
-
-            return applyImageCachePolicy(
-
-                response,
-
-                true
-            );
-
-        } catch (error) {
-
-            // Never log credentials or signed request URLs
-
-            console.error(
-                '[KADOO B2 WORKER ERROR]',
-                error.message
-            );
-
+          if (!incomingHostLabel) {
             return errorResponse(
-                'Image delivery failed',
-                502
+              'Unable to determine bucket from hostname',
+              400
             );
+          }
+
+          upstreamUrl.hostname =
+            `${incomingHostLabel}.${endpoint}`;
+
+          break;
         }
+
+        default:
+
+          upstreamUrl.hostname =
+            `${bucketName}.${endpoint}`;
+
+          break;
+      }
+
+      // -------------------------------------------------
+      // 6. RCLONE PATH HANDLING
+      // -------------------------------------------------
+
+      if (rcloneDownload) {
+
+        if (bucketName === '$path') {
+
+          upstreamUrl.pathname =
+            objectPath.replace(/^file\//, '');
+
+        } else {
+
+          upstreamUrl.pathname =
+            objectPath.replace(/^file\/[^/]+\//, '');
+        }
+      }
+
+      // -------------------------------------------------
+      // 7. S3 AUTHENTICATION
+      // -------------------------------------------------
+
+      const client = new AwsClient({
+
+        accessKeyId,
+
+        secretAccessKey,
+
+        service: 's3',
+
+        region,
+
+        retries: 0,
+
+      });
+
+      const requestHeaders = filterHeaders(
+        request.headers,
+        env
+      );
+
+      const originalMethod = request.method;
+
+      // -------------------------------------------------
+      // 8. SIGN REQUEST
+      // -------------------------------------------------
+
+      // Sign HEAD as GET, matching official Backblaze behavior.
+
+      const signedRequest = await client.sign(
+        upstreamUrl.toString(),
+        {
+          method: 'GET',
+          headers: requestHeaders,
+        }
+      );
+
+      // -------------------------------------------------
+      // 9. RANGE REQUEST HANDLING
+      // -------------------------------------------------
+
+      if (signedRequest.headers.has('range')) {
+
+        let attempts = RANGE_RETRY_ATTEMPTS;
+
+        let response;
+
+        do {
+
+          const controller = new AbortController();
+
+          response = await fetch(
+            signedRequest.url,
+            {
+              method: signedRequest.method,
+              headers: signedRequest.headers,
+              signal: controller.signal,
+            }
+          );
+
+          if (response.headers.has('content-range')) {
+
+            if (attempts < RANGE_RETRY_ATTEMPTS) {
+              console.log(
+                '[KADOO B2] Range retry succeeded'
+              );
+            }
+
+            break;
+
+          }
+
+          if (!response.ok) break;
+
+          attempts--;
+
+          console.error(
+            '[KADOO B2] Missing content-range; retries left:',
+            attempts
+          );
+
+          if (attempts > 0) {
+            controller.abort();
+          }
+
+        } while (attempts > 0);
+
+        await logUpstreamResponse(
+          response,
+          signedRequest,
+          region
+        );
+
+        if (originalMethod === 'HEAD') {
+          return applyImageCachePolicy(
+            createHeadResponse(response),
+            false
+          );
+        }
+
+        return applyImageCachePolicy(
+          response,
+          false
+        );
+      }
+
+      // -------------------------------------------------
+      // 10. FETCH FROM BACKBLAZE
+      // -------------------------------------------------
+
+      // Send the signed request exactly once.
+
+      const response = await fetch(signedRequest);
+
+      await logUpstreamResponse(
+        response,
+        signedRequest,
+        region
+      );
+
+      // -------------------------------------------------
+      // 11. HEAD RESPONSE
+      // -------------------------------------------------
+
+      if (originalMethod === 'HEAD') {
+        return applyImageCachePolicy(
+          createHeadResponse(response),
+          false
+        );
+      }
+
+      // -------------------------------------------------
+      // 12. IMAGE DELIVERY + CACHE
+      // -------------------------------------------------
+
+      return applyImageCachePolicy(
+        response,
+        true
+      );
+
+    } catch (error) {
+
+      // Never log secrets or Authorization headers.
+
+      console.error(
+        '[KADOO B2 WORKER ERROR]',
+        error?.message || 'Unknown error'
+      );
+
+      return errorResponse(
+        'Image delivery failed',
+        502
+      );
     }
+  },
 };
