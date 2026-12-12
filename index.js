@@ -256,16 +256,29 @@ export default {
         // 7. S3 AUTHENTICATION
         // -------------------------------------------------
 
-        const client = new AwsClient({
 
-            accessKeyId:
-                env['B2_APPLICATION_KEY_ID'],
+const accessKeyId = String(
+    env['B2_APPLICATION_KEY_ID'] || ''
+).trim();
 
-            secretAccessKey:
-                env['B2_APPLICATION_KEY'],
+const secretAccessKey = String(
+    env['B2_APPLICATION_KEY'] || ''
+).trim();
 
-            service: "s3"
-        });
+if (!accessKeyId || !secretAccessKey) {
+    throw new Error(
+        "Missing Backblaze B2 credentials"
+    );
+}
+
+const client = new AwsClient({
+    accessKeyId,
+    secretAccessKey,
+    service: "s3",
+    region: "us-east-005",
+    retries: 0
+});
+
 
         const requestMethod = request.method;
 
