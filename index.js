@@ -1,23 +1,25 @@
 
-//
+// =====================================================
 // KADOO IMAGE DELIVERY WORKER
 // Backblaze B2 Private Bucket
-// Cloudflare Workers Cache
+// Cloudflare Image Delivery + Cache
 //
-// Adapted from:
+// Based on the official Backblaze implementation:
 // https://github.com/backblaze-b2-samples/cloudflare-b2
-//
+// =====================================================
 
 import { AwsClient } from 'aws4fetch';
 
 // =====================================================
-// CONFIGURATION
+// 1. CONFIGURATION
 // =====================================================
 
 const UNSIGNABLE_HEADERS = [
     'x-forwarded-proto',
     'x-real-ip',
     'accept-encoding',
+
+    // Conditional headers are not consistently forwarded
     'if-match',
     'if-modified-since',
     'if-none-match',
@@ -25,51 +27,66 @@ const UNSIGNABLE_HEADERS = [
     'if-unmodified-since',
 ];
 
-// B2 requires HTTPS on port 443
-const HTTPS_PROTOCOL = "https:";
-const HTTPS_PORT = "443";
+const HTTPS_PROTOCOL = 'https:';
+const HTTPS_PORT = '443';
 
-// Range request retries
 const RANGE_RETRY_ATTEMPTS = 3;
 
-// Cache durations
+// Browser cache: 24 hours
 const BROWSER_CACHE_SECONDS = 86400;
+
+// Cloudflare edge cache: 30 days
 const CLOUDFLARE_CACHE_SECONDS = 2592000;
 
 // =====================================================
-// HEADER FILTER
+// 2. FILTER REQUEST HEADERS
 // =====================================================
 
 function filterHeaders(headers, env) {
 
     return new Headers(
-        Array.from(headers.entries())
-            .filter(pair => !(
-                UNSIGNABLE_HEADERS.includes(pair[0]) ||
-                pair[0].startsWith('cf-') ||
-                (
-                    'ALLOWED_HEADERS' in env &&
-                    !env['ALLOWED_HEADERS'].includes(pair[0])
-                )
-            ))
+        Array.from(headers.entries()).filter(([name]) => {
+
+            const headerName = name.toLowerCase();
+
+            if (UNSIGNABLE_HEADERS.includes(headerName)) {
+                return false;
+            }
+
+            if (headerName.startsWith('cf-')) {
+                return false;
+            }
+
+            if (
+                Array.isArray(env.ALLOWED_HEADERS) &&
+                !env.ALLOWED_HEADERS.includes(headerName)
+            ) {
+                return false;
+            }
+
+            return true;
+        })
     );
 }
 
 // =====================================================
-// HEAD RESPONSE
+// 3. HEAD RESPONSE
 // =====================================================
 
 function createHeadResponse(response) {
 
     return new Response(null, {
+
         headers: response.headers,
+
         status: response.status,
+
         statusText: response.statusText
     });
 }
 
 // =====================================================
-// CLOUDFLARE IMAGE CACHE POLICY
+// 4. CACHE POLICY
 // =====================================================
 
 function applyImageCachePolicy(response, allowCache = false) {
@@ -77,44 +94,56 @@ function applyImageCachePolicy(response, allowCache = false) {
     const headers = new Headers(response.headers);
 
     const contentType = (
-        headers.get("content-type") || ""
+        headers.get('content-type') || ''
     ).toLowerCase();
 
     const isCacheableImage =
+
         allowCache &&
+
         response.status === 200 &&
-        contentType.startsWith("image/") &&
-        !headers.has("set-cookie") &&
-        !headers.has("content-range");
+
+        contentType.startsWith('image/') &&
+
+        !headers.has('set-cookie') &&
+
+        !headers.has('content-range');
 
     if (isCacheableImage) {
 
         // Browser cache: 24 hours
+
         headers.set(
-            "Cache-Control",
+            'Cache-Control',
             `public, max-age=${BROWSER_CACHE_SECONDS}, immutable`
         );
 
-        // Cloudflare edge cache: 30 days
-        // This header is consumed by Cloudflare
-        // and is not exposed to the browser.
+        // Generic CDN cache
 
         headers.set(
-            "Cloudflare-CDN-Cache-Control",
+            'CDN-Cache-Control',
+            `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
+        );
+
+        // Cloudflare-specific CDN cache
+
+        headers.set(
+            'Cloudflare-CDN-Cache-Control',
             `public, max-age=${CLOUDFLARE_CACHE_SECONDS}`
         );
 
     } else {
 
-        // Never cache errors, partial responses or HEAD responses
+        // Never cache errors, HEAD or partial responses
+
         headers.set(
-            "Cache-Control",
-            "no-store"
+            'Cache-Control',
+            'no-store'
         );
 
-        headers.delete(
-            "Cloudflare-CDN-Cache-Control"
-        );
+        headers.delete('CDN-Cache-Control');
+
+        headers.delete('Cloudflare-CDN-Cache-Control');
     }
 
     return new Response(response.body, {
@@ -128,7 +157,7 @@ function applyImageCachePolicy(response, allowCache = false) {
 }
 
 // =====================================================
-// BUCKET LIST REQUEST DETECTION
+// 5. BUCKET LIST DETECTION
 // =====================================================
 
 function isListBucketRequest(env, path) {
@@ -136,252 +165,365 @@ function isListBucketRequest(env, path) {
     const pathSegments = path.split('/');
 
     return (
-        env['BUCKET_NAME'] === "$path" &&
+
+        env.BUCKET_NAME === '$path' &&
         pathSegments.length < 2
+
     ) || (
-        env['BUCKET_NAME'] !== "$path" &&
+
+        env.BUCKET_NAME !== '$path' &&
         path.length === 0
+
     );
 }
 
 // =====================================================
-// MAIN WORKER
+// 6. ERROR RESPONSE
+// =====================================================
+
+function errorResponse(message, status = 500) {
+
+    return new Response(message, {
+
+        status,
+
+        headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff'
+        }
+    });
+}
+
+// =====================================================
+// 7. MAIN WORKER
 // =====================================================
 
 export default {
 
     async fetch(request, env) {
 
-        // -------------------------------------------------
-        // 1. METHOD VALIDATION
-        // -------------------------------------------------
+        try {
 
-        if (!['GET', 'HEAD'].includes(request.method)) {
+            // -------------------------------------------------
+            // METHOD VALIDATION
+            // -------------------------------------------------
 
-            return new Response(null, {
+            if (!['GET', 'HEAD'].includes(request.method)) {
 
-                status: 405,
-
-                statusText: "Method Not Allowed",
-
-                headers: {
-                    "Cache-Control": "no-store"
-                }
-            });
-        }
-
-        // -------------------------------------------------
-        // 2. URL NORMALIZATION
-        // -------------------------------------------------
-
-        const url = new URL(request.url);
-
-        url.protocol = HTTPS_PROTOCOL;
-
-        url.port = HTTPS_PORT;
-
-        let path = url.pathname.replace(/^\//, '');
-
-        path = path.replace(/\/$/, '');
-
-        // -------------------------------------------------
-        // 3. BLOCK BUCKET LISTING
-        // -------------------------------------------------
-
-        if (
-            isListBucketRequest(env, path) &&
-            String(env['ALLOW_LIST_BUCKET']) !== "true"
-        ) {
-
-            return new Response(null, {
-
-                status: 404,
-
-                statusText: "Not Found",
-
-                headers: {
-                    "Cache-Control": "no-store"
-                }
-            });
-        }
-
-        // -------------------------------------------------
-        // 4. RCLONE CONFIGURATION
-        // -------------------------------------------------
-
-        const rcloneDownload =
-            String(env["RCLONE_DOWNLOAD"]) === 'true';
-
-        // -------------------------------------------------
-        // 5. B2 ENDPOINT ROUTING
-        // -------------------------------------------------
-
-        switch (env['BUCKET_NAME']) {
-
-            case "$path":
-
-                url.hostname = env['B2_ENDPOINT'];
-
-                break;
-
-            case "$host":
-
-                url.hostname =
-                    url.hostname.split('.')[0] +
-                    '.' +
-                    env['B2_ENDPOINT'];
-
-                break;
-
-            default:
-
-                url.hostname =
-                    env['BUCKET_NAME'] +
-                    "." +
-                    env['B2_ENDPOINT'];
-
-                break;
-        }
-
-        // -------------------------------------------------
-        // 6. REQUEST HEADERS
-        // -------------------------------------------------
-
-        const headers = filterHeaders(
-            request.headers,
-            env
-        );
-
-        // -------------------------------------------------
-        // 7. S3 AUTHENTICATION
-        // -------------------------------------------------
-
-
-const accessKeyId = String(
-    env['B2_APPLICATION_KEY_ID'] || ''
-).trim();
-
-const secretAccessKey = String(
-    env['B2_APPLICATION_KEY'] || ''
-).trim();
-
-if (!accessKeyId || !secretAccessKey) {
-    throw new Error(
-        "Missing Backblaze B2 credentials"
-    );
-}
-
-const client = new AwsClient({
-    accessKeyId,
-    secretAccessKey,
-    service: "s3",
-    region: "us-east-005",
-    retries: 0
-});
-
-
-        const requestMethod = request.method;
-
-        // -------------------------------------------------
-        // 8. RCLONE DOWNLOAD MODE
-        // -------------------------------------------------
-
-        if (rcloneDownload) {
-
-            if (env['BUCKET_NAME'] === "$path") {
-
-                url.pathname =
-                    path.replace(/^file\//, "");
-
-            } else {
-
-                url.pathname =
-                    path.replace(/^file\/[^/]+\//, "");
+                return errorResponse(
+                    'Method Not Allowed',
+                    405
+                );
             }
-        }
 
-        // -------------------------------------------------
-        // 9. SIGN REQUEST
-        // -------------------------------------------------
+            // -------------------------------------------------
+            // ENVIRONMENT VALIDATION
+            // -------------------------------------------------
 
-        const signedRequest = await client.sign(
+            const accessKeyId = String(
+                env.B2_APPLICATION_KEY_ID || ''
+            ).trim();
 
-            url.toString(),
+            const secretAccessKey = String(
+                env.B2_APPLICATION_KEY || ''
+            ).trim();
 
-            {
-                method: 'GET',
+            const endpoint = String(
+                env.B2_ENDPOINT || ''
+            ).trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 
-                headers: headers
-            }
-        );
+            const bucketName = String(
+                env.BUCKET_NAME || ''
+            ).trim();
 
-        // -------------------------------------------------
-        // 10. RANGE REQUEST HANDLING
-        // -------------------------------------------------
+            if (
+                !accessKeyId ||
+                !secretAccessKey ||
+                !endpoint ||
+                !bucketName
+            ) {
 
-        if (signedRequest.headers.has("range")) {
-
-            let attempts = RANGE_RETRY_ATTEMPTS;
-
-            let response;
-
-            do {
-
-                const controller = new AbortController();
-
-                response = await fetch(
-
-                    signedRequest.url,
-
-                    {
-
-                        method: signedRequest.method,
-
-                        headers: signedRequest.headers,
-
-                        signal: controller.signal
-                    }
+                console.error(
+                    'Missing required Worker configuration'
                 );
 
-                if (response.headers.has("content-range")) {
+                return errorResponse(
+                    'Worker configuration is incomplete',
+                    500
+                );
+            }
 
-                    if (attempts < RANGE_RETRY_ATTEMPTS) {
+            // -------------------------------------------------
+            // URL NORMALIZATION
+            // -------------------------------------------------
 
-                        console.log(
-                            `Range retry succeeded: ${signedRequest.url}`
-                        );
-                    }
+            const url = new URL(request.url);
+
+            // B2 only supports HTTPS on port 443
+
+            url.protocol = HTTPS_PROTOCOL;
+
+            url.port = HTTPS_PORT;
+
+            // Preserve the exact incoming object path.
+            // Do not remove "=" or decode/rewrite path segments.
+
+            let path = url.pathname.replace(/^\//, '');
+
+            path = path.replace(/\/$/, '');
+
+            // -------------------------------------------------
+            // BLOCK BUCKET LISTING
+            // -------------------------------------------------
+
+            if (
+
+                isListBucketRequest(
+                    { BUCKET_NAME: bucketName },
+                    path
+                ) &&
+
+                String(env.ALLOW_LIST_BUCKET) !== 'true'
+
+            ) {
+
+                return errorResponse(
+                    'Not Found',
+                    404
+                );
+            }
+
+            // -------------------------------------------------
+            // RCLONE CONFIGURATION
+            // -------------------------------------------------
+
+            const rcloneDownload =
+                String(env.RCLONE_DOWNLOAD) === 'true';
+
+            // -------------------------------------------------
+            // B2 ENDPOINT ROUTING
+            // -------------------------------------------------
+
+            switch (bucketName) {
+
+                case '$path':
+
+                    url.hostname = endpoint;
 
                     break;
 
-                } else if (response.ok) {
+                case '$host':
 
-                    attempts--;
+                    url.hostname =
+                        url.hostname.split('.')[0] +
+                        '.' +
+                        endpoint;
 
-                    console.error(
-                        `Missing content-range. Remaining retries: ${attempts}`
-                    );
+                    break;
 
-                    if (attempts > 0) {
+                default:
 
-                        controller.abort();
-                    }
+                    url.hostname =
+                        bucketName +
+                        '.' +
+                        endpoint;
+
+                    break;
+            }
+
+            // -------------------------------------------------
+            // FILTER REQUEST HEADERS
+            // -------------------------------------------------
+
+            const headers = filterHeaders(
+                request.headers,
+                env
+            );
+
+            // -------------------------------------------------
+            // S3 AUTHENTICATION
+            // -------------------------------------------------
+
+            // Important:
+            // Let aws4fetch detect the Backblaze region
+            // from the final S3 hostname.
+            //
+            // For this account it should detect:
+            // us-east-005
+            //
+            // Do not change the signed URL or Host afterward.
+
+            const client = new AwsClient({
+
+                accessKeyId,
+
+                secretAccessKey,
+
+                service: 's3',
+
+                retries: 0
+
+            });
+
+            // Preserve original request method
+
+            const requestMethod = request.method;
+
+            // -------------------------------------------------
+            // RCLONE DOWNLOAD MODE
+            // -------------------------------------------------
+
+            if (rcloneDownload) {
+
+                if (bucketName === '$path') {
+
+                    url.pathname =
+                        path.replace(/^file\//, '');
 
                 } else {
 
-                    break;
+                    url.pathname =
+                        path.replace(/^file\/[^/]+\//, '');
+                }
+            }
+
+            // -------------------------------------------------
+            // SIGN REQUEST
+            // -------------------------------------------------
+
+            // Preserve the official Backblaze behavior:
+            // Sign HEAD requests as GET because Cloudflare
+            // may transform HEAD requests upstream.
+
+            const signedRequest = await client.sign(
+
+                url.toString(),
+
+                {
+
+                    method: 'GET',
+
+                    headers
+                }
+            );
+
+            // -------------------------------------------------
+            // RANGE REQUEST HANDLING
+            // -------------------------------------------------
+
+            if (signedRequest.headers.has('range')) {
+
+                let attempts = RANGE_RETRY_ATTEMPTS;
+
+                let response;
+
+                do {
+
+                    const controller = new AbortController();
+
+                    response = await fetch(
+
+                        signedRequest.url,
+
+                        {
+
+                            method: signedRequest.method,
+
+                            headers: signedRequest.headers,
+
+                            signal: controller.signal
+
+                        }
+                    );
+
+                    if (response.headers.has('content-range')) {
+
+                        if (attempts < RANGE_RETRY_ATTEMPTS) {
+
+                            console.log(
+                                'Range request retry succeeded'
+                            );
+                        }
+
+                        break;
+
+                    } else if (response.ok) {
+
+                        attempts--;
+
+                        console.error(
+                            `Missing content-range. Remaining retries: ${attempts}`
+                        );
+
+                        if (attempts > 0) {
+
+                            controller.abort();
+                        }
+
+                    } else {
+
+                        break;
+                    }
+
+                } while (attempts > 0);
+
+                if (attempts <= 0) {
+
+                    console.error(
+                        'Range request did not return content-range'
+                    );
                 }
 
-            } while (attempts > 0);
+                // HEAD must never be cached
 
-            if (attempts <= 0) {
+                if (requestMethod === 'HEAD') {
 
-                console.error(
-                    `Range request failed after ${RANGE_RETRY_ATTEMPTS} attempts.`
+                    return applyImageCachePolicy(
+
+                        createHeadResponse(response),
+
+                        false
+                    );
+                }
+
+                // Range responses are not cached by this policy
+
+                return applyImageCachePolicy(
+
+                    response,
+
+                    false
                 );
             }
 
-            // HEAD must never be cached
+            // -------------------------------------------------
+            // FETCH FROM BACKBLAZE
+            // -------------------------------------------------
+
+            const response = await fetch(signedRequest);
+
+            // -------------------------------------------------
+            // UPSTREAM DIAGNOSTICS
+            // -------------------------------------------------
+
+            console.log(
+
+                '[KADOO B2]',
+
+                'Method:', requestMethod,
+
+                'Status:', response.status,
+
+                'Request ID:',
+                response.headers.get('x-amz-request-id') || 'N/A'
+
+            );
+
+            // -------------------------------------------------
+            // HEAD RESPONSE
+            // -------------------------------------------------
+
             if (requestMethod === 'HEAD') {
 
                 return applyImageCachePolicy(
@@ -392,44 +534,30 @@ const client = new AwsClient({
                 );
             }
 
-            // Range response is not explicitly cached here
+            // -------------------------------------------------
+            // IMAGE DELIVERY + CACHE
+            // -------------------------------------------------
+
             return applyImageCachePolicy(
 
                 response,
 
-                false
+                true
+            );
+
+        } catch (error) {
+
+            // Never log credentials or signed request URLs
+
+            console.error(
+                '[KADOO B2 WORKER ERROR]',
+                error.message
+            );
+
+            return errorResponse(
+                'Image delivery failed',
+                502
             );
         }
-
-        // -------------------------------------------------
-        // 11. FETCH FROM BACKBLAZE
-        // -------------------------------------------------
-
-        const response = await fetch(signedRequest);
-
-        // -------------------------------------------------
-        // 12. HEAD RESPONSE
-        // -------------------------------------------------
-
-        if (requestMethod === 'HEAD') {
-
-            return applyImageCachePolicy(
-
-                createHeadResponse(response),
-
-                false
-            );
-        }
-
-        // -------------------------------------------------
-        // 13. IMAGE CACHE POLICY
-        // -------------------------------------------------
-
-        return applyImageCachePolicy(
-
-            response,
-
-            true
-        );
     }
 };
