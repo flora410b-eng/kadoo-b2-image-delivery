@@ -497,38 +497,75 @@ export default {
                 );
             }
 
+
             // -------------------------------------------------
             // FETCH FROM BACKBLAZE
             // -------------------------------------------------
 
-const signedUrl = new URL(signedRequest.url);
+            // Signature diagnostics (no secrets exposed)
 
-const authorization =
-    signedRequest.headers.get('authorization') || '';
+            const signedUrl = new URL(signedRequest.url);
 
-const scopeMatch = authorization.match(
-    /Credential=[^/]+\/([^,]+)/
-);
+            const authorization =
+                signedRequest.headers.get('authorization') || '';
 
-const headersMatch = authorization.match(
-    /SignedHeaders=([^,]+)/
-);
+            const scopeMatch = authorization.match(
+                /Credential=[^/]+\/([^,]+)/
+            );
 
-console.log('[KADOO SIG DIAGNOSTICS]', JSON.stringify({
-    host: signedUrl.host,
-    path: signedUrl.pathname,
-    method: signedRequest.method,
-    credentialScope: scopeMatch?.[1] || 'NOT_FOUND',
-    signedHeaders: headersMatch?.[1] || 'NOT_FOUND',
-    hasPayloadHash: signedRequest.headers.has(
-        'x-amz-content-sha256'
-    ),
-    hasDate: signedRequest.headers.has('x-amz-date')
-}));
+            const headersMatch = authorization.match(
+                /SignedHeaders=([^,]+)/
+            );
 
-const response = await fetch(signedRequest);
+            console.log('[KADOO SIG DIAGNOSTICS]', JSON.stringify({
+                host: signedUrl.host,
+                path: signedUrl.pathname,
+                method: signedRequest.method,
+                credentialScope: scopeMatch?.[1] || 'NOT_FOUND',
+                signedHeaders: headersMatch?.[1] || 'NOT_FOUND',
+                hasPayloadHash: signedRequest.headers.has(
+                    'x-amz-content-sha256'
+                ),
+                hasDate: signedRequest.headers.has('x-amz-date')
+            }));
+
+            // Execute the signed request exactly once
 
             const response = await fetch(signedRequest);
+
+            // -------------------------------------------------
+            // UPSTREAM DIAGNOSTICS
+            // -------------------------------------------------
+
+            console.log(
+                '[KADOO B2]',
+                'Method:', requestMethod,
+                'Status:', response.status,
+                'Request ID:',
+                response.headers.get('x-amz-request-id') || 'N/A'
+            );
+
+            // -------------------------------------------------
+            // HEAD RESPONSE
+            // -------------------------------------------------
+
+            if (requestMethod === 'HEAD') {
+
+                return applyImageCachePolicy(
+                    createHeadResponse(response),
+                    false
+                );
+            }
+
+            // -------------------------------------------------
+            // IMAGE DELIVERY + CACHE
+            // -------------------------------------------------
+
+            return applyImageCachePolicy(
+                response,
+                true
+            );
+
 
             // -------------------------------------------------
             // UPSTREAM DIAGNOSTICS
