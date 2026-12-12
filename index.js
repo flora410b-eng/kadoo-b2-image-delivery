@@ -501,6 +501,33 @@ export default {
             // FETCH FROM BACKBLAZE
             // -------------------------------------------------
 
+const signedUrl = new URL(signedRequest.url);
+
+const authorization =
+    signedRequest.headers.get('authorization') || '';
+
+const scopeMatch = authorization.match(
+    /Credential=[^/]+\/([^,]+)/
+);
+
+const headersMatch = authorization.match(
+    /SignedHeaders=([^,]+)/
+);
+
+console.log('[KADOO SIG DIAGNOSTICS]', JSON.stringify({
+    host: signedUrl.host,
+    path: signedUrl.pathname,
+    method: signedRequest.method,
+    credentialScope: scopeMatch?.[1] || 'NOT_FOUND',
+    signedHeaders: headersMatch?.[1] || 'NOT_FOUND',
+    hasPayloadHash: signedRequest.headers.has(
+        'x-amz-content-sha256'
+    ),
+    hasDate: signedRequest.headers.has('x-amz-date')
+}));
+
+const response = await fetch(signedRequest);
+
             const response = await fetch(signedRequest);
 
             // -------------------------------------------------
