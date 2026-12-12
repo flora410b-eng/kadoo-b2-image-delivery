@@ -4,22 +4,9 @@ Provide access to one or more private [Backblaze B2](https://www.backblaze.com/b
 
 Informal testing suggests that there is negligible performance overhead imposed by signing the request.
 
-## Download the Source Code
+## Configuration
 
-```shell
-git clone git@github.com:backblaze-b2-samples/cloudflare-b2.git
-cd cloudflare-b2
-```
-
-You must also install dependencies before you can deploy or publish the worker:
-
-```shell
-npm install
-```
-
-## Worker Configuration
-
-Open `wrangler.toml` and configure `B2_APPLICATION_KEY_ID`, `B2_ENDPOINT` and `BUCKET_NAME`. You may also configure `ALLOWED_HEADERS` to restrict the set of headers that will be signed and included in the upstream request to Backblaze B2, and `RCLONE_DOWNLOAD` to use the worker with rclone's `--b2-download-url` option.
+Copy `wrangler.toml.template` to `wrangler.toml` and configure `B2_APPLICATION_KEY_ID`, `B2_ENDPOINT` and `BUCKET_NAME`. You may also configure `ALLOWED_HEADERS` to restrict the set of headers that will be signed and included in the upstream request to Backblaze B2.
 
 ```toml
 [vars]
@@ -36,9 +23,6 @@ BUCKET_NAME = "$path"
 # to list the bucket’s objects. You can allow or deny this functionality in the
 # Worker via ALLOW_LIST_BUCKET
 ALLOW_LIST_BUCKET = "<true, if you want to allow clients to list objects, otherwise false>"
-# If set, the worker will strip the `file/` prefix from incoming request paths.
-# See https://rclone.org/b2/#b2-download-url
-RCLONE_DOWNLOAD = "<true, if you are using the Worker to proxy downloads for rclone, otherwise false>"
 # If set, these headers will be included in the signed upstream request
 # alongside the minimal set of headers required for an AWS v4 signature:
 # "authorization", "x-amz-content-sha256" and "x-amz-date".
@@ -102,23 +86,25 @@ Note that, if you use the `$host` configuration, you must configure a [Route](ht
 
 ### Restricting Signed HTTP Headers in the Upstream Request
 
-By default, all HTTP headers in the downstream request from the client are signed and included in the upstream request to Backblaze B2, except the following:
+By default, all HTTP headers in the downstream request from the client are signed and included in the upstream request to Backlaze B2, except the following:
 
 * Cloudflare headers with the prefix `cf-`, plus `x-forwarded-proto` and `x-real-ip`: these are set in the downstream request by Cloudflare, rather than by the client. In addition, `x-real-ip` is removed from the upstream request.
 * `accept-encoding`: No matter what the client passes, Cloudflare sets `accept-encoding` in the incoming request to `gzip, br` and then modifies the outgoing request, setting `accept-encoding` to `gzip`. This breaks the AWS v4 signature.
-* Conditional headers such as `if-match` and `if-modified-since` may be sent by the client but Cloudflare does not forward them in the upstream request if it does not have the resource in its cache, since Cloudflare needs the resource unconditionally.
 
-If you wish to further restrict the set of headers that will be signed and included, you can configure `ALLOWED_HEADERS` in `wrangler.toml`. If `ALLOWED_HEADERS` is set, then  the listed headers will be included in the signed upstream request alongside the minimal set of headers required for an AWS v4 signature: `authorization`, `x-amz-content-sha256` and `x-amz-date`.
+If you wish to further restrict the set of headers that will be signed and included, you can configure `ALLOWED_HEADERS` in `wrangler.toml`. If `ALLOWED_HEADERS` is set, then the listed  headers will be included in the signed upstream request alongside the minimal set of headers required for an AWS v4 signature: `authorization`, `x-amz-content-sha256` and `x-amz-date`.
 
 Note that, if `x-amz-content-sha256` is not included in `ALLOWED_HEADERS`, then any value supplied in the incoming request will be discarded and `x-amz-content-sha256` will be set to `UNSIGNED-PAYLOAD` in the outgoing request.
 
 If you do set `ALLOWED_HEADERS`, it is your responsibility to ensure that the list of headers that you specify supports the functionality that your client apps use, for example, `range` for [HTTP range requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Range_requests). The list below, the HTTP headers listed in the [AWS S3 GetObject documentation](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) currently supported by Backblaze B2, is a suggested starting point:
 
-```
 ALLOWED_HEADERS = [
     "content-type",
     "date",
     "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-unmodified-since",
     "range",
     "x-amz-content-sha256",
     "x-amz-date",
@@ -126,31 +112,8 @@ ALLOWED_HEADERS = [
     "x-amz-server-side-encryption-customer-key",
     "x-amz-server-side-encryption-customer-key-md5"
 ]
-```
 
 Note that HTTP headers are not case-sensitive. `host` will match `host`, `Host` and `HOST`.
-
-## Rclone Custom Endpoint for Downloads
-
-[Rclone's B2 integration](https://rclone.org/b2/) includes an option to specify a custom endpoint for downloads: [`--b2-download-url`](https://rclone.org/b2/#b2-download-url). Given such a custom endpoint, rather than reading files directly via the B2 Native API, Rclone reads them from that endpoint.
-
-If you wish to use the Rclone custom endpoint feature with this Worker, you must set the `RCLONE_DOWNLOAD` environment variable to `true` in `wrangler.toml` or the Cloudflare Dashboard:
-
-```toml
-RCLONE_DOWNLOAD = "true"
-```
-
-Rclone assumes that the Cloudflare endpoint is proxying the B2 Native API, which supports "friendly" download URLs of the form `https://f000.backblazeb2.com/file/bucket-name/path/to/file.txt`. So, given the custom endpoint `https://mysubdomain.mydomain.tld`, Rclone requests a URL such as `https://mysubdomain.mydomain.tld/file/bucket-name/path/to/file.txt`.
-
-## Bucket Configuration
-
-Since the bucket is private, the Cloudflare Worker signs each request to Backblaze B2 using the application key, and includes the signature in the request’s `Authorization` HTTP header. By default, [Cloudflare does not cache content](https://developers.cloudflare.com/cache/concepts/cache-control/#conditions) where the request contains the `Authorization` header, so you must set your bucket’s info to include a cache-control directive.
-
-* Sign in to your Backblaze account.
-* In the left navigation menu under B2 Cloud Storage, click **Buckets**.
-* Locate your bucket in the list and click **Bucket Settings**.
-* Set **Bucket Info** to `{"Cache-Control":"public"}`. If you wish, you can set additional [cache-control directives](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control#directives), for example, to direct Cloudflare to cache each file for a day, you would set **Bucket Info** to `{"Cache-Control": "public, max-age=86400"}`.
-* Click **Update Bucket**.
 
 ## Wrangler
 
